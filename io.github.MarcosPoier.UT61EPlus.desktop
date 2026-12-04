@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=UT61E+ Logger
+Comment=View and record readings from a UNI-T UT61E+
+Exec=ut61eplus
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Utility;Electronics;
+Keywords=multimeter;UNI-T;voltage;measurements;

@@ -1,132 +1,107 @@
-import hid
-import time
+#!/usr/bin/python3
+"""Launch UT61E+ Logger or record timestamped readings from a script."""
+
+import argparse
+import math
 import sys
-import csv
-import datetime
-import matplotlib.pyplot as plt
-import matplotlib.animation as animation
+import time
 
-# Import the protocol logic from your existing file
-from read_ut161b import VID, PID, handle_request, parse_meas_result
+from meter import Meter, MeterError
+from recording import CsvRecording, Sample
 
-# --- CONFIGURATION ---
-LOG_FILE = "ut61e_log.csv"
-UPDATE_INTERVAL_MS = 250  # 4 times a second (Adjust if beep is annoying)
 
-class MultimeterPlotter:
-    def __init__(self):
-        self.device = self.setup_meter()
-        self.paused = False
-        self.start_time = time.time()
+def interval_ms(value):
+    try:
+        interval = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Enter an integer interval in milliseconds.") from error
+    if interval < 250:
+        raise argparse.ArgumentTypeError("The shortest polling interval is 250 ms.")
+    return interval
 
-        # Data Storage
-        self.times = []
-        self.values = []
-        self.units = []
 
-        # Setup CSV Logging
-        self.csv_file = open(LOG_FILE, 'w', newline='')
-        self.csv_writer = csv.writer(self.csv_file)
-        self.csv_writer.writerow(["Timestamp", "Elapsed_Seconds", "Value", "Unit", "Mode"])
-        print(f"Logging data to {LOG_FILE}...")
+def positive_seconds(value):
+    try:
+        duration = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Enter a positive duration in seconds.") from error
+    if not math.isfinite(duration) or duration <= 0:
+        raise argparse.ArgumentTypeError("Enter a positive duration in seconds.")
+    return duration
 
-        # Setup Graph
-        self.fig, self.ax = plt.subplots()
-        self.line, = self.ax.plot([], [], color='#00ff00', linewidth=1.5)
 
-        # Styling for "Industrial" look
-        self.fig.patch.set_facecolor('#222222')
-        self.ax.set_facecolor('#1a1a1a')
-        self.ax.grid(True, color='#444444', linestyle='--')
-        self.ax.spines['bottom'].set_color('white')
-        self.ax.spines['left'].set_color('white')
-        self.ax.tick_params(axis='x', colors='white')
-        self.ax.tick_params(axis='y', colors='white')
-        self.title_text = self.ax.set_title("Waiting for data...", color='white', fontsize=14)
-        self.ax.set_xlabel("Time (seconds)", color='white')
+def positive_samples(value):
+    result = int(value)
+    if result < 1:
+        raise argparse.ArgumentTypeError("Enter at least one sample.")
+    return result
 
-        # Connect Keyboard Event (Space to Pause)
-        self.fig.canvas.mpl_connect('key_press_event', self.on_key)
 
-    def setup_meter(self):
+def record(args):
+    with Meter.connect() as meter, CsvRecording(args.output) as log:
+        deadline = log.start + args.duration if args.duration is not None else None
+        polls = 0
+        last = None
         try:
-            device = hid.device()
-            device.open(VID, PID)
-            print(f"Connected to {device.get_product_string()}")
-            # Initialization
-            handle_request(device, 0x5f)
-            handle_request(device, 0x30)
-            handle_request(device, 0x42)
-            return device
-        except Exception as e:
-            print(f"Error: {e}")
-            sys.exit(1)
+            while deadline is None or time.monotonic() < deadline:
+                started = time.monotonic()
+                sample = Sample.now(meter.read())
+                if deadline is not None and sample.time > deadline:
+                    break
+                polls += 1
+                if not args.skip_repeats or sample.reading != last:
+                    log.append(sample)
+                    last = sample.reading
+                if args.samples is not None and polls >= args.samples:
+                    break
+                next_poll = started + args.interval / 1000
+                if deadline is not None and next_poll >= deadline:
+                    time.sleep(max(0, deadline - time.monotonic()))
+                    break
+                time.sleep(max(0, next_poll - time.monotonic()))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            print(f"Saved {log.count} readings to {log.path}", file=sys.stderr)
+        return 0 if log.count else 1
 
-    def on_key(self, event):
-        if event.key == ' ':
-            self.paused = not self.paused
-            state = "PAUSED" if self.paused else "RUNNING"
-            self.title_text.set_text(f"Status: {state}")
-            print(f"\n[System] Graph {state}")
 
-    def update(self, frame):
-        if self.paused:
-            return self.line,
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("gui", help="Open the desktop app (default).")
+    commands.add_parser("probe", help="Identify the connected UT61E+ and fetch one reading.")
+    recorder = commands.add_parser("record", help="Record to a new CSV file.")
+    recorder.add_argument("--output", "-o", required=True, help="Path to a new CSV file.")
+    recorder.add_argument("--interval", type=interval_ms, default=1000, metavar="MS",
+                          help="Polling interval in milliseconds (default 1000, minimum 250).")
+    stop = recorder.add_mutually_exclusive_group()
+    stop.add_argument("--samples", type=positive_samples, help="Stop after this many meter polls.")
+    stop.add_argument("--duration", type=positive_seconds, metavar="SECONDS",
+                      help="Stop after this many seconds. With neither limit, use Ctrl+C.")
+    recorder.add_argument("--skip-repeats", action="store_true",
+                          help="Keep only the first of consecutive identical readings.")
+    args = parser.parse_args()
 
-        # 1. Request Data
-        try:
-            resp = handle_request(self.device, 0x5e)
-            result = parse_meas_result(resp)
-        except Exception as e:
-            print(f"Read Error: {e}")
-            return self.line,
+    try:
+        if args.command == "probe":
+            with Meter.connect() as meter:
+                reading = meter.read()
+                detail = " ".join(filter(None, (
+                    reading.display, reading.unit, reading.mode, reading.component,
+                )))
+                print(f"UT61E+  •  {detail}  •  {reading.status}")
+            return 0
+        if args.command == "record":
+            return record(args)
+        from desktop import run
+        return run()
+    except (MeterError, OSError) as error:
+        print(f"UT61E+: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
-        if result and result['value']:
-            try:
-                # 2. Parse Data
-                val = float(result['value'])
-                unit = result['unit']
-                mode = result['mode']
-                elapsed = round(time.time() - self.start_time, 2)
-                timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-                # 3. Store Data
-                self.times.append(elapsed)
-                self.values.append(val)
-                self.units.append(unit)
-
-                # 4. Save to CSV
-                self.csv_writer.writerow([timestamp, elapsed, val, unit, mode])
-
-                # 5. Update Graph
-                self.line.set_data(self.times, self.values)
-
-                # Smart Axis Resizing
-                self.ax.relim()
-                self.ax.autoscale_view()
-
-                # Dynamic Title
-                status = f"[{mode}] {val} {unit}"
-                self.title_text.set_text(status)
-
-                # Terminal Output (so you know it's alive)
-                sys.stdout.write(f"\r{status}   ")
-                sys.stdout.flush()
-
-            except ValueError:
-                # Handle "O.L" (Over Limit)
-                pass
-
-        return self.line, self.title_text
-
-    def start(self):
-        # Interval determines beep speed. 250ms is fast, 1000ms is slow.
-        ani = animation.FuncAnimation(self.fig, self.update, interval=UPDATE_INTERVAL_MS, blit=False)
-        plt.show()
-        # Cleanup on close
-        self.csv_file.close()
-        self.device.close()
 
 if __name__ == "__main__":
-    app = MultimeterPlotter()
-    app.start()
+    sys.exit(main())
